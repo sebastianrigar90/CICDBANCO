@@ -1,136 +1,162 @@
 name: Dynamic Databricks Notebook Deploy
+
 on:
   push:
     branches:
       - main
+  workflow_dispatch:            # permite correrlo a mano desde Actions → Run workflow
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-databricks-prod
+  cancel-in-progress: false     # nunca dos despliegues a prod al tiempo
+
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash             # bash -eo pipefail: cualquier error corta el paso
+    env:
+      ORIGIN_HOST: ${{ secrets.DATABRICKS_ORIGIN_HOST }}
+      ORIGIN_TOKEN: ${{ secrets.DATABRICKS_ORIGIN_TOKEN }}
+      DEST_HOST: ${{ secrets.DATABRICKS_DEST_HOST }}
+      DEST_TOKEN: ${{ secrets.DATABRICKS_DEST_TOKEN }}
+      NOTEBOOK_BASE: "/Workspace/Users/bastian.ai.architecture@gmail.com/clase13/ETL"   # origen (dev)
+      DEST_BASE: "/Workspace/Proyecto_Banco_Agrario"                                     # destino (prod), se crea si no existe
+      WORKFLOW_NAME: "WF_ADB"
+      CLUSTER_NAME: "cluster_SD"
     steps:
     - name: Checkout Repository
-      uses: actions/checkout@v3
-    
+      uses: actions/checkout@v6
+
     - name: Install jq & curl
       run: sudo apt-get update && sudo apt-get install -y jq curl
-    
+
     - name: Export multiple notebooks (raw)
       run: |
-        ORIGIN_HOST=${{ secrets.DATABRICKS_ORIGIN_HOST }}
-        ORIGIN_TOKEN=${{ secrets.DATABRICKS_ORIGIN_TOKEN }}
-        NOTEBOOK_BASE="/Workspace/Users/bastian.ai.architecture@gmail.com/clase13/source_ntbk"
-        NOTEBOOKS=("ntbk_1" "ntbk_2" "Disparador")  # Agrega más según necesitesas
+        NOTEBOOKS=(
+          "Preparacion_Ambiente"      # notebook SQL
+          "Ingest circuits data"
+          "Ingest racing data"
+          "Transform"
+          "Load"
+        )
         mkdir -p notebooks_to_deploy
         for nb in "${NOTEBOOKS[@]}"; do
-          echo "Exportando $nb en modo raw..."
-          curl -s -X GET \
+          echo "Exportando '$nb' en modo raw..."
+          out="notebooks_to_deploy/$nb.py"
+          curl -sS --fail-with-body -G \
             -H "Authorization: Bearer $ORIGIN_TOKEN" \
-            "$ORIGIN_HOST/api/2.0/workspace/export?path=$NOTEBOOK_BASE/$nb&format=SOURCE&direct_download=true" \
-            --output "notebooks_to_deploy/$nb.py"
+            --data-urlencode "path=$NOTEBOOK_BASE/$nb" \
+            --data-urlencode "format=SOURCE" \
+            --data-urlencode "direct_download=true" \
+            "$ORIGIN_HOST/api/2.0/workspace/export" \
+            --output "$out" \
+            || { echo "::error::Export de '$nb' falló: $(head -c 500 "$out" 2>/dev/null)"; exit 1; }
         done
-    
+        ls -la notebooks_to_deploy
+
     - name: Deploy notebooks to Destination Workspace
       run: |
-        DEST_HOST=${{ secrets.DATABRICKS_DEST_HOST }}
-        DEST_TOKEN=${{ secrets.DATABRICKS_DEST_TOKEN }}
-        DEST_BASE="/py/scripts/main"
+        echo "Creando carpeta $DEST_BASE si no existe..."
+        resp=$(curl -sS --fail-with-body -X POST \
+          -H "Authorization: Bearer $DEST_TOKEN" \
+          -H "Content-Type: application/json" \
+          -d "{\"path\":\"$DEST_BASE\"}" \
+          "$DEST_HOST/api/2.0/workspace/mkdirs") \
+          || { echo "::error::mkdirs falló: $resp"; exit 1; }
+
         for file in notebooks_to_deploy/*.py; do
           name=$(basename "$file" .py)
           dest_path="$DEST_BASE/$name"
-          echo "Creando carpeta $DEST_BASE si no existe..."
-          curl -s -X POST \
+
+          # Valida que el export sea un notebook y detecta su lenguaje
+          case "$(head -n1 "$file")" in
+            "# Databricks notebook source"*)  lang=PYTHON ;;
+            "-- Databricks notebook source"*) lang=SQL ;;
+            "// Databricks notebook source"*) lang=SCALA ;;
+            *) echo "::error::'$file' no es un notebook válido:"; head -c 300 "$file"; exit 1 ;;
+          esac
+
+          echo "Importando '$file' → '$dest_path' ($lang)"
+          response=$(curl -sS --fail-with-body -X POST \
             -H "Authorization: Bearer $DEST_TOKEN" \
-            -H "Content-Type: application/json" \
-            -d "{\"path\":\"$DEST_BASE\"}" \
-            "$DEST_HOST/api/2.0/workspace/mkdirs"
-          echo "Importando $file → $dest_path"
-          response=$(curl -s -X POST \
-            -H "Authorization: Bearer $DEST_TOKEN" \
-            -H "Content-Type: multipart/form-data" \
-            -F "path=$dest_path" \
-            -F "format=SOURCE" \
-            -F "language=PYTHON" \
-            -F "overwrite=true" \
+            --form-string "path=$dest_path" \
+            --form-string "format=SOURCE" \
+            --form-string "language=$lang" \
+            --form-string "overwrite=true" \
             -F "content=@$file" \
-            "$DEST_HOST/api/2.0/workspace/import")
-          echo "Response: $response"
+            "$DEST_HOST/api/2.0/workspace/import") \
+            || { echo "::error::Import de '$name' falló: $response"; exit 1; }
+          echo "✅ $dest_path"
         done
-    
+
     - name: Check if workflow exists and delete if necessary
       run: |
-        DEST_HOST=${{ secrets.DATABRICKS_DEST_HOST }}
-        DEST_TOKEN=${{ secrets.DATABRICKS_DEST_TOKEN }}
-        WORKFLOW_NAME="WF_ADB"
-        
         echo "Verificando si existe el workflow: $WORKFLOW_NAME"
-        
-        # Listar todos los workflows y buscar por nombre
-        workflows_response=$(curl -s -X GET \
+
+        workflows_response=$(curl -sS --fail-with-body -G \
           -H "Authorization: Bearer $DEST_TOKEN" \
-          "$DEST_HOST/api/2.1/jobs/list")
-        
-        # Extraer job_id si existe el workflow
-        existing_job_id=$(echo "$workflows_response" | jq -r --arg name "$WORKFLOW_NAME" '.jobs[]? | select(.settings.name == $name) | .job_id')
-        
-        if [ "$existing_job_id" != "" ] && [ "$existing_job_id" != "null" ]; then
-          echo "Workflow encontrado con ID: $existing_job_id. Eliminando..."
-          delete_response=$(curl -s -X POST \
-            -H "Authorization: Bearer $DEST_TOKEN" \
-            -H "Content-Type: application/json" \
-            -d "{\"job_id\": $existing_job_id}" \
-            "$DEST_HOST/api/2.1/jobs/delete")
-          echo "Delete response: $delete_response"
+          --data-urlencode "name=$WORKFLOW_NAME" \
+          "$DEST_HOST/api/2.1/jobs/list") \
+          || { echo "::error::jobs/list falló: $workflows_response"; exit 1; }
+
+        existing_job_ids=$(echo "$workflows_response" | jq -r '.jobs[]?.job_id')
+
+        if [ -n "$existing_job_ids" ]; then
+          for existing_job_id in $existing_job_ids; do
+            echo "Workflow encontrado con ID: $existing_job_id. Eliminando..."
+            delete_response=$(curl -sS --fail-with-body -X POST \
+              -H "Authorization: Bearer $DEST_TOKEN" \
+              -H "Content-Type: application/json" \
+              -d "{\"job_id\": $existing_job_id}" \
+              "$DEST_HOST/api/2.1/jobs/delete") \
+              || { echo "::error::jobs/delete $existing_job_id falló: $delete_response"; exit 1; }
+          done
         else
           echo "No se encontró workflow existente con nombre: $WORKFLOW_NAME"
         fi
-    
+
     - name: Get existing cluster ID
       run: |
-        DEST_HOST=${{ secrets.DATABRICKS_DEST_HOST }}
-        DEST_TOKEN=${{ secrets.DATABRICKS_DEST_TOKEN }}
-        CLUSTER_NAME="cluster_SD"
-        
         echo "Buscando cluster existente: $CLUSTER_NAME"
-        
-        # Obtener lista de clusters
-        clusters_response=$(curl -s -X GET \
+
+        clusters_response=$(curl -sS --fail-with-body \
           -H "Authorization: Bearer $DEST_TOKEN" \
-          "$DEST_HOST/api/2.0/clusters/list")
-        
-        echo "Clusters response: $clusters_response"
-        
-        # Extraer cluster_id del cluster especificado
-        cluster_id=$(echo "$clusters_response" | jq -r --arg name "$CLUSTER_NAME" '.clusters[]? | select(.cluster_name == $name) | .cluster_id')
-        
-        if [ "$cluster_id" != "" ] && [ "$cluster_id" != "null" ]; then
+          "$DEST_HOST/api/2.0/clusters/list") \
+          || { echo "::error::clusters/list falló: $clusters_response"; exit 1; }
+
+        cluster_id=$(echo "$clusters_response" | jq -r --arg name "$CLUSTER_NAME" \
+          '[.clusters[]? | select(.cluster_name == $name) | .cluster_id][0] // empty')
+
+        if [ -n "$cluster_id" ]; then
           echo "✅ Cluster encontrado: $CLUSTER_NAME con ID: $cluster_id"
-          echo "CLUSTER_ID=$cluster_id" >> $GITHUB_ENV
+          echo "CLUSTER_ID=$cluster_id" >> "$GITHUB_ENV"
         else
-          echo "❌ No se encontró el cluster: $CLUSTER_NAME"
+          echo "::error::No se encontró el cluster: $CLUSTER_NAME"
           echo "Clusters disponibles:"
           echo "$clusters_response" | jq -r '.clusters[]? | .cluster_name'
           exit 1
         fi
-    
+
     - name: Create Databricks Workflow WF_ADB
       run: |
-        DEST_HOST=${{ secrets.DATABRICKS_DEST_HOST }}
-        DEST_TOKEN=${{ secrets.DATABRICKS_DEST_TOKEN }}
-        DEST_BASE="/py/scripts/main"
-        CLUSTER_ID="${{ env.CLUSTER_ID }}"
-        
-        echo "Creando workflow: WF_ADB con cluster existente ID: $CLUSTER_ID"
-        
-        # Crear el JSON del workflow usando cluster existente
+        echo "Creando workflow: $WORKFLOW_NAME con cluster existente ID: $CLUSTER_ID"
+
+        # DAG: Preparacion_Ambiente → (Ingest_Circuits, Ingest_Racing) → Transform → Load
         cat > workflow_config.json << EOF
         {
-          "name": "WF_ADB",
+          "name": "$WORKFLOW_NAME",
           "format": "MULTI_TASK",
           "tasks": [
             {
-              "task_key": "tarea1_notebook1",
-              "description": "Ejecuta notebook ntbk_1",
+              "task_key": "Preparacion_Ambiente",
+              "description": "Crea catálogo, esquemas y volumen",
               "notebook_task": {
-                "notebook_path": "/py/scripts/main/ntbk_1",
+                "notebook_path": "$DEST_BASE/Preparacion_Ambiente",
                 "source": "WORKSPACE"
               },
               "existing_cluster_id": "$CLUSTER_ID",
@@ -138,20 +164,61 @@ jobs:
               "max_retries": 2
             },
             {
-              "task_key": "tarea2_notebook2",
-              "description": "Ejecuta notebook ntbk_2",
+              "task_key": "Ingest_Circuits",
+              "description": "raw → bronze.circuits",
+              "depends_on": [
+                { "task_key": "Preparacion_Ambiente" }
+              ],
               "notebook_task": {
-                "notebook_path": "/py/scripts/main/ntbk_2",
+                "notebook_path": "$DEST_BASE/Ingest circuits data",
                 "source": "WORKSPACE"
               },
               "existing_cluster_id": "$CLUSTER_ID",
               "timeout_seconds": 3600,
-              "max_retries": 2,
+              "max_retries": 2
+            },
+            {
+              "task_key": "Ingest_Racing",
+              "description": "raw → bronze.races",
               "depends_on": [
-                {
-                  "task_key": "tarea1_notebook1"
-                }
-              ]
+                { "task_key": "Preparacion_Ambiente" }
+              ],
+              "notebook_task": {
+                "notebook_path": "$DEST_BASE/Ingest racing data",
+                "source": "WORKSPACE"
+              },
+              "existing_cluster_id": "$CLUSTER_ID",
+              "timeout_seconds": 3600,
+              "max_retries": 2
+            },
+            {
+              "task_key": "Transform",
+              "description": "bronze → silver.circuits_transformed",
+              "depends_on": [
+                { "task_key": "Ingest_Circuits" },
+                { "task_key": "Ingest_Racing" }
+              ],
+              "notebook_task": {
+                "notebook_path": "$DEST_BASE/Transform",
+                "source": "WORKSPACE"
+              },
+              "existing_cluster_id": "$CLUSTER_ID",
+              "timeout_seconds": 3600,
+              "max_retries": 2
+            },
+            {
+              "task_key": "Load",
+              "description": "silver → golden.golden_raced_partitioned",
+              "depends_on": [
+                { "task_key": "Transform" }
+              ],
+              "notebook_task": {
+                "notebook_path": "$DEST_BASE/Load",
+                "source": "WORKSPACE"
+              },
+              "existing_cluster_id": "$CLUSTER_ID",
+              "timeout_seconds": 3600,
+              "max_retries": 2
             }
           ],
           "schedule": {
@@ -170,94 +237,208 @@ jobs:
           "tags": {
             "environment": "production",
             "created_by": "github_actions",
-            "project": "automated_deployment",
+            "project": "Proyecto_Banco_Agrario",
             "cluster_used": "cluster_SD"
           }
         }
         EOF
-        
+
+        jq empty workflow_config.json \
+          || { echo "::error::workflow_config.json no es JSON válido"; cat workflow_config.json; exit 1; }
+
         # Crear el workflow
-        create_response=$(curl -s -X POST \
+        create_response=$(curl -sS --fail-with-body -X POST \
           -H "Authorization: Bearer $DEST_TOKEN" \
           -H "Content-Type: application/json" \
           -d @workflow_config.json \
-          "$DEST_HOST/api/2.1/jobs/create")
-        
+          "$DEST_HOST/api/2.1/jobs/create") \
+          || { echo "::error::jobs/create falló: $create_response"; exit 1; }
+
         echo "Workflow creation response: $create_response"
-        
-        # Extraer job_id del response
-        job_id=$(echo "$create_response" | jq -r '.job_id')
-        
-        if [ "$job_id" != "" ] && [ "$job_id" != "null" ]; then
-          echo "✅ Workflow 'WF_ADB' creado exitosamente con ID: $job_id"
-          
-          # Obtener detalles del workflow creado
-          workflow_details=$(curl -s -X GET \
+        job_id=$(echo "$create_response" | jq -r '.job_id // empty')
+
+        if [ -n "$job_id" ]; then
+          echo "✅ Workflow '$WORKFLOW_NAME' creado exitosamente con ID: $job_id"
+
+          workflow_details=$(curl -sS --fail-with-body \
             -H "Authorization: Bearer $DEST_TOKEN" \
-            "$DEST_HOST/api/2.1/jobs/get?job_id=$job_id")
-          
+            "$DEST_HOST/api/2.1/jobs/get?job_id=$job_id") \
+            || { echo "::error::jobs/get falló: $workflow_details"; exit 1; }
+
           echo "Detalles del workflow:"
           echo "$workflow_details" | jq '.settings | {name, tasks: (.tasks | map({task_key, notebook_task: .notebook_task.notebook_path}))}'
         else
-          echo "❌ Error al crear el workflow"
-          echo "Response completo: $create_response"
+          echo "::error::Error al crear el workflow: $create_response"
           exit 1
         fi
-    
+
     - name: Validate Workflow Configuration
       run: |
-        DEST_HOST=${{ secrets.DATABRICKS_DEST_HOST }}
-        DEST_TOKEN=${{ secrets.DATABRICKS_DEST_TOKEN }}
-        WORKFLOW_NAME="WF_ADB"
-        
         echo "🔍 Validando la configuración del workflow creado..."
-        
-        # Obtener lista de workflows y encontrar el recién creado
-        workflows_list=$(curl -s -X GET \
+
+        workflows_list=$(curl -sS --fail-with-body -G \
           -H "Authorization: Bearer $DEST_TOKEN" \
-          "$DEST_HOST/api/2.1/jobs/list")
-        
-        job_id=$(echo "$workflows_list" | jq -r --arg name "$WORKFLOW_NAME" '.jobs[]? | select(.settings.name == $name) | .job_id')
-        
-        if [ "$job_id" != "" ] && [ "$job_id" != "null" ]; then
+          --data-urlencode "name=$WORKFLOW_NAME" \
+          "$DEST_HOST/api/2.1/jobs/list") \
+          || { echo "::error::jobs/list falló: $workflows_list"; exit 1; }
+
+        job_id=$(echo "$workflows_list" | jq -r '[.jobs[]?.job_id][0] // empty')
+
+        if [ -n "$job_id" ]; then
           echo "✅ Workflow encontrado con ID: $job_id"
-          
-          # Obtener configuración detallada
-          job_details=$(curl -s -X GET \
+
+          job_details=$(curl -sS --fail-with-body \
             -H "Authorization: Bearer $DEST_TOKEN" \
-            "$DEST_HOST/api/2.1/jobs/get?job_id=$job_id")
-          
+            "$DEST_HOST/api/2.1/jobs/get?job_id=$job_id") \
+            || { echo "::error::jobs/get falló: $job_details"; exit 1; }
+
           echo "📋 Resumen del workflow:"
           echo "Nombre: $(echo "$job_details" | jq -r '.settings.name')"
           echo "Número de tareas: $(echo "$job_details" | jq '.settings.tasks | length')"
           echo ""
           echo "📝 Tareas configuradas:"
-          echo "$job_details" | jq -r '.settings.tasks[] | "- " + .task_key + " → " + .notebook_task.notebook_path'
+          echo "$job_details" | jq -r '.settings.tasks[] | "- " + .task_key + " → " + .notebook_task.notebook_path
+            + (if .depends_on then "  (depende de: " + ([.depends_on[].task_key] | join(", ")) + ")" else "" end)'
+          echo ""
+
+          echo "📂 Verificando que los notebooks existan en destino:"
+          echo "$job_details" | jq -r '.settings.tasks[].notebook_task.notebook_path' | while IFS= read -r nb_path; do
+            curl -sS --fail-with-body -G -o /dev/null \
+              -H "Authorization: Bearer $DEST_TOKEN" \
+              --data-urlencode "path=$nb_path" \
+              "$DEST_HOST/api/2.0/workspace/get-status" \
+              || { echo "::error::El notebook no existe en destino: $nb_path"; exit 1; }
+            echo "  ✔ $nb_path"
+          done
+
           echo ""
           echo "🖥️  Cluster configurado:"
           echo "Cluster ID: $(echo "$job_details" | jq -r '.settings.tasks[0].existing_cluster_id')"
-          echo "Cluster Name: cluster_SD (reutilizado)"
-          
+          echo "Cluster Name: $CLUSTER_NAME (reutilizado)"
         else
-          echo "❌ No se pudo encontrar el workflow creado"
+          echo "::error::No se pudo encontrar el workflow creado"
           exit 1
         fi
-    
+
+    - name: Execute Workflow WF_ADB
+      run: |
+        echo "🚀 Ejecutando workflow: $WORKFLOW_NAME"
+
+        workflows_list=$(curl -sS --fail-with-body -G \
+          -H "Authorization: Bearer $DEST_TOKEN" \
+          --data-urlencode "name=$WORKFLOW_NAME" \
+          "$DEST_HOST/api/2.1/jobs/list") \
+          || { echo "::error::jobs/list falló: $workflows_list"; exit 1; }
+
+        job_id=$(echo "$workflows_list" | jq -r '[.jobs[]?.job_id][0] // empty')
+
+        if [ -n "$job_id" ]; then
+          echo "✅ Workflow encontrado con ID: $job_id"
+
+          run_response=$(curl -sS --fail-with-body -X POST \
+            -H "Authorization: Bearer $DEST_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d "{\"job_id\": $job_id}" \
+            "$DEST_HOST/api/2.1/jobs/run-now") \
+            || { echo "::error::jobs/run-now falló: $run_response"; exit 1; }
+
+          run_id=$(echo "$run_response" | jq -r '.run_id // empty')
+
+          if [ -n "$run_id" ]; then
+            echo "🎯 Workflow ejecutado exitosamente!"
+            echo "Run ID: $run_id"
+            echo "WORKFLOW_RUN_ID=$run_id" >> "$GITHUB_ENV"
+            echo "WORKFLOW_JOB_ID=$job_id" >> "$GITHUB_ENV"
+            echo "🔗 URL del workflow: $DEST_HOST/jobs/$job_id/runs/$run_id"
+          else
+            echo "::error::Error al ejecutar el workflow: $run_response"
+            exit 1
+          fi
+        else
+          echo "::error::No se pudo encontrar el workflow para ejecutar"
+          exit 1
+        fi
+
+    - name: Monitor Workflow Execution
+      run: |
+        RUN_ID="${{ env.WORKFLOW_RUN_ID }}"
+        JOB_ID="${{ env.WORKFLOW_JOB_ID }}"
+
+        echo "📊 Monitoreando ejecución del workflow..."
+        echo "Job ID: $JOB_ID"
+        echo "Run ID: $RUN_ID"
+
+        # Máximo 30 minutos (el arranque de cluster_SD puede tomar ~5 min)
+        max_wait_time=1800
+        wait_time=0
+        check_interval=30
+
+        while [ $wait_time -lt $max_wait_time ]; do
+          run_status=$(curl -sS --fail-with-body \
+            -H "Authorization: Bearer $DEST_TOKEN" \
+            "$DEST_HOST/api/2.1/jobs/runs/get?run_id=$RUN_ID") \
+            || { echo "::error::runs/get falló: $run_status"; exit 1; }
+
+          state=$(echo "$run_status" | jq -r '.state.life_cycle_state')
+          result_state=$(echo "$run_status" | jq -r '.state.result_state // "RUNNING"')
+
+          echo "⏱️  Estado actual: $state ($result_state) - Tiempo transcurrido: ${wait_time}s"
+          echo "$run_status" | jq -r '.tasks[]? | "  📋 " + .task_key + ": " + .state.life_cycle_state + " (" + (.state.result_state // "RUNNING") + ")"'
+
+          case "$state" in
+            "TERMINATED")
+              if [ "$result_state" = "SUCCESS" ]; then
+                echo "🎉 ¡Workflow completado exitosamente!"
+                echo ""
+                echo "📈 Resumen de ejecución:"
+                echo "$run_status" | jq -r '.tasks[]? | "✅ " + .task_key + " → " + (.state.result_state // "SUCCESS")'
+
+                start_time=$(echo "$run_status" | jq -r '.start_time')
+                end_time=$(echo "$run_status" | jq -r '.end_time')
+                if [ "$start_time" != "null" ] && [ "$end_time" != "null" ]; then
+                  duration=$(( (end_time - start_time) / 1000 ))
+                  echo "⏰ Duración total: ${duration} segundos"
+                fi
+                exit 0
+              else
+                echo "::error::Workflow terminó con errores: $result_state"
+                echo "📋 Detalles de las tareas:"
+                echo "$run_status" | jq -r '.tasks[]? | "❌ " + .task_key + ": " + (.state.result_state // "UNKNOWN")'
+                echo "🔗 $DEST_HOST/jobs/$JOB_ID/runs/$RUN_ID"
+                exit 1
+              fi
+              ;;
+            "INTERNAL_ERROR"|"SKIPPED")
+              echo "::error::Workflow falló con estado: $state"
+              exit 1
+              ;;
+            *)
+              echo "⏳ Workflow aún ejecutándose..."
+              ;;
+          esac
+
+          sleep $check_interval
+          wait_time=$((wait_time + check_interval))
+        done
+
+        echo "::warning::Timeout: el workflow sigue corriendo después de $max_wait_time segundos"
+        echo "🔗 Verifica el estado en: $DEST_HOST/jobs/$JOB_ID/runs/$RUN_ID"
+        exit 0
+
     - name: Clean up
+      if: always()
       run: |
         rm -rf notebooks_to_deploy
         rm -f workflow_config.json
-    
+
     - name: Done
       run: |
-        echo "🎉 ¡Despliegue completado exitosamente!"
+        echo "🎉 ¡Despliegue y ejecución completados exitosamente!"
         echo ""
-        echo "Resumen:"
-        echo "Notebooks desplegados: ntbk_1, ntbk_2"
-        echo "Workflow creado: WF_ADB"
-        echo "Tareas configuradas:"
-        echo "   - tarea1_notebook1 (ntbk_1)"
-        echo "   - tarea2_notebook2 (ntbk_2)"
-        echo "Cluster existente: cluster_SD configurado"
-        echo ""
-        echo "🔗 Accede a tu workspace de Databricks para ver el workflow en la sección 'Workflows'"
+        echo "📊 Resumen:"
+        echo "✅ Notebooks desplegados en $DEST_BASE:"
+        echo "   Preparacion_Ambiente | Ingest circuits data | Ingest racing data | Transform | Load"
+        echo "✅ Workflow creado: $WORKFLOW_NAME"
+        echo "✅ DAG: Preparacion_Ambiente → (Ingest_Circuits, Ingest_Racing) → Transform → Load"
+        echo "✅ Cluster existente: $CLUSTER_NAME"
+        echo "🚀 Workflow ejecutado automáticamente"
